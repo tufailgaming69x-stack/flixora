@@ -1,14 +1,11 @@
 name: Build APK
-
 on:
   push:
   workflow_dispatch:
-
 permissions:
   contents: write
   pages: write
   id-token: write
-
 jobs:
   apk:
     runs-on: ubuntu-latest
@@ -17,25 +14,41 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y imagemagick unzip
+      - uses: actions/setup-node@v4
         with:
           node-version: 20
-
-      - name: Set up Java
-        uses: actions/setup-java@v4
+      - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: 17
-
-      # Fix for: convert: command not found
-      - name: Install ImageMagick
+      - name: Prepare project files
+        shell: bash
         run: |
-          sudo apt-get update
-          sudo apt-get install -y imagemagick
-          command -v convert
-
+          set -euo pipefail
+          if [[ ! -f index.html || ! -f app.js ]]; then
+            ZIP_FILE="$(find . -maxdepth 2 -type f -iname '*.zip' ! -path './.git/*' | sort | head -n 1 || true)"
+            if [[ -z "$ZIP_FILE" ]]; then
+              echo "ERROR: No project source files and no ZIP archive found."
+              echo "Upload this ZIP to the repository root, or extract its contents there."
+              exit 1
+            fi
+            echo "Extracting archive: $ZIP_FILE"
+            mkdir -p _project_extract
+            unzip -o "$ZIP_FILE" -d _project_extract
+            SOURCE_DIR="$(find _project_extract -type f -name index.html -printf '%h\\n' | head -n 1)"
+            if [[ -z "$SOURCE_DIR" ]]; then
+              echo "ERROR: index.html was not found inside $ZIP_FILE"
+              exit 1
+            fi
+            cp "$SOURCE_DIR"/* .
+          fi
+          for file in index.html app.js owner.js more.js config.js manifest.json icon.png; do
+            [[ -f "$file" ]] || { echo "ERROR: Required project file is missing: $file"; exit 1; }
+          done
       - name: Build both apps
         env:
           SITE: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/
@@ -43,85 +56,50 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # The project may already be extracted in the repository root.
-          # If not, extract the newest flixora-v*.zip archive.
-          if [ ! -f index.html ] || [ ! -f app.js ]; then
-            ZIP_FILE="$(find . -maxdepth 1 -type f -name 'flixora-v*.zip' -printf '%f\n' | sort -V | tail -n 1)"
-            if [ -z "$ZIP_FILE" ]; then
-              echo "Project files are missing and no flixora-v*.zip archive was found."
-              exit 1
-            fi
-            unzip -o "$ZIP_FILE"
-          fi
-
-          for required in index.html app.js owner.js more.js config.js manifest.json icon.png; do
-            if [ ! -f "$required" ]; then
-              echo "Required project file is missing: $required"
-              exit 1
-            fi
-          done
-
           build() {
-            local app_name="$1"
-            local app_id="$2"
-            local output_apk="$3"
-            local extra_config="$4"
-
+            local app_name="$1" app_id="$2" output_apk="$3" extra_config="$4"
             rm -rf b
             mkdir -p b/www
             cp index.html app.js owner.js more.js config.js manifest.json icon.png b/www/
-            printf "\nconst SHARE_URL='%s';\nconst APK_URL='%s';\n%s\n" "$SITE" "$APK" "$extra_config" >> b/www/config.js
-
+            printf "\\nconst SHARE_URL='%s';\\nconst APK_URL='%s';\\n%s\\n" "$SITE" "$APK" "$extra_config" >> b/www/config.js
             cd b
             npm init -y
             npm install @capacitor/core@6.1.2 @capacitor/cli@6.1.2 @capacitor/android@6.1.2 @capacitor/app@6.0.1 @capacitor/browser@6.0.2 @capacitor/share@6.0.2
             npx cap init "$app_name" "$app_id" --web-dir www
             npx cap add android
-
             local res="android/app/src/main/res"
             rm -rf "$res/mipmap-anydpi-v26"
             for f in "$res"/mipmap-*/ic_launcher*.png; do
-              [ -f "$f" ] && cp ../icon.png "$f"
+              [[ -f "$f" ]] && cp ../icon.png "$f"
             done
             for f in "$res"/drawable*/splash.png; do
-              [ -f "$f" ] && convert ../icon.png -resize 400x400 -background '#02030a' -gravity center -extent 1080x1920 "$f"
+              [[ -f "$f" ]] && convert ../icon.png -resize 400x400 -background '#02030a' -gravity center -extent 1080x1920 "$f"
             done
-
-            if [ "$app_id" = "com.dhara.app" ]; then
+            if [[ "$app_id" == "com.dhara.app" ]]; then
               sed -i 's#</intent-filter>#</intent-filter><intent-filter><action android:name="android.intent.action.VIEW"/><category android:name="android.intent.category.DEFAULT"/><category android:name="android.intent.category.BROWSABLE"/><data android:scheme="com.dhara.app"/></intent-filter>#' android/app/src/main/AndroidManifest.xml
             fi
-
             (cd android && chmod +x gradlew && ./gradlew assembleDebug)
             cp android/app/build/outputs/apk/debug/app-debug.apk "../$output_apk"
             cd ..
           }
-
           build "Flixora Owner" com.flixora.owner flixora-owner.apk "const OWNER_APP=true;"
           build "Flixora" com.dhara.app flixora.apk ""
-
-      - name: Upload APK artifacts
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
           name: flixora-apk
           path: |
             flixora.apk
             flixora-owner.apk
           if-no-files-found: error
-
       - name: Publish APK release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "v${{ github.run_number }}-${{ github.run_attempt }}" \
-            flixora.apk flixora-owner.apk \
-            --title "FLIXORA APKs" --latest
-
-      - name: Upload Pages artifact
-        uses: actions/upload-pages-artifact@v3
+          gh release create "v${{ github.run_number }}-${{ github.run_attempt }}" \\
+            flixora.apk flixora-owner.apk --title "FLIXORA APKs" --latest
+      - uses: actions/upload-pages-artifact@v3
         continue-on-error: true
         with:
           path: b/www
-
-      - name: Deploy to GitHub Pages
-        uses: actions/deploy-pages@v4
+      - uses: actions/deploy-pages@v4
         continue-on-error: true
